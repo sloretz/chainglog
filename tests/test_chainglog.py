@@ -12,6 +12,8 @@ from unittest import mock
 
 from catkin_pkg.changelog import get_changelog_from_path
 from catkin_pkg.package_version import get_forthcoming_label
+
+import chainglog
 from chainglog import ChainglogError, MissingApiKeyError, cli
 from chainglog.ai import AI, _validate_summary_deterministically
 from chainglog.vcs import VCS
@@ -51,6 +53,20 @@ def _create_package(
     if changelog_text is not None:
         (pkg_dir / "CHANGELOG.rst").write_text(changelog_text, encoding="utf-8")
     return pkg_dir
+
+
+class FakeAI:
+    """Fake AI summarizer that avoids network calls during unit tests."""
+
+    def __init__(self, summary_text: str, model: str = chainglog.DEFAULT_MODEL):
+        self.summary_text = summary_text
+        self.model = model
+        self.calls: list[str] = []
+        self.summarize_commit = mock.MagicMock(side_effect=self._summarize)
+
+    def _summarize(self, message: str) -> str:
+        self.calls.append(message)
+        return self.summary_text
 
 
 def _init_multi_pkg_repo(tmp: Path) -> Path:
@@ -260,8 +276,7 @@ class ChangeFilteringTests(unittest.TestCase):
             _git(repo, "add", "pkg_a/foo.txt")
             _git(repo, "commit", "-m", "Add foo to pkg_a")
 
-            fake_ai = mock.MagicMock()
-            fake_ai.summarize_commit.return_value = "Summary of Add foo"
+            fake_ai = FakeAI("Summary of Add foo")
             with (
                 mock.patch("chainglog.ai.AI", return_value=fake_ai),
                 mock.patch.object(sys, "argv", ["chainglog", "update", str(repo)]),
@@ -283,7 +298,7 @@ class ChangeFilteringTests(unittest.TestCase):
             _git(repo, "add", "pkg_b/b2.txt")
             _git(repo, "commit", "-m", "Newer pkg_b change")
 
-            fake_ai = mock.MagicMock()
+            fake_ai = FakeAI("")
             fake_ai.summarize_commit.side_effect = lambda msg: msg.strip()
             with (
                 mock.patch("chainglog.ai.AI", return_value=fake_ai),
@@ -322,8 +337,7 @@ Changelog for package solo_pkg
             _git(repo, "add", ".")
             _git(repo, "commit", "-m", "Initial commit")
 
-            fake_ai = mock.MagicMock()
-            fake_ai.summarize_commit.return_value = "Initial implementation"
+            fake_ai = FakeAI("Initial implementation")
             with (
                 mock.patch("chainglog.ai.AI", return_value=fake_ai),
                 mock.patch.object(sys, "argv", ["chainglog", "update", str(repo)]),
@@ -352,8 +366,7 @@ Changelog for package solo_pkg
             _git(repo, "add", "pkg_a/foo.txt")
             _git(repo, "commit", "-m", "Add foo")
 
-            fake_ai = mock.MagicMock()
-            fake_ai.summarize_commit.return_value = "Add foo"
+            fake_ai = FakeAI("Add foo")
             with (
                 mock.patch("chainglog.ai.AI", return_value=fake_ai),
                 mock.patch.object(sys, "argv", ["chainglog", "update", str(repo)]),
@@ -392,8 +405,7 @@ Forthcoming
             _git(repo, "add", "pkg_a/foo.txt")
             _git(repo, "commit", "-m", "Add foo to pkg_a")
 
-            fake_ai = mock.MagicMock()
-            fake_ai.summarize_commit.return_value = "Summary of Add foo"
+            fake_ai = FakeAI("Summary of Add foo")
             with (
                 mock.patch("chainglog.ai.AI", return_value=fake_ai),
                 mock.patch.object(sys, "argv", ["chainglog", "update", str(repo)]),
@@ -433,8 +445,7 @@ Forthcoming
             _git(repo, "add", "pkg_a/foo.txt")
             _git(repo, "commit", "-m", "Change pkg_a")
 
-            fake_ai = mock.MagicMock()
-            fake_ai.summarize_commit.return_value = "Summary of Change pkg_a"
+            fake_ai = FakeAI("Summary of Change pkg_a")
             with (
                 mock.patch("chainglog.ai.AI", return_value=fake_ai),
                 mock.patch.object(
@@ -460,8 +471,7 @@ class EmptySectionTests(unittest.TestCase):
             _git(repo, "add", "pkg_a/foo.txt")
             _git(repo, "commit", "-m", "Add foo to pkg_a")
 
-            fake_ai = mock.MagicMock()
-            fake_ai.summarize_commit.return_value = "Summary of Add foo"
+            fake_ai = FakeAI("Summary of Add foo")
             with (
                 mock.patch("chainglog.ai.AI", return_value=fake_ai),
                 mock.patch.object(sys, "argv", ["chainglog", "update", str(repo)]),
@@ -487,8 +497,7 @@ class EmptySectionTests(unittest.TestCase):
             _git(repo, "add", "pkg_a/foo.txt")
             _git(repo, "commit", "-m", "Fix bug in pkg_a")
 
-            fake_ai = mock.MagicMock()
-            fake_ai.summarize_commit.return_value = "Summary of Fix bug"
+            fake_ai = FakeAI("Summary of Fix bug")
             with (
                 mock.patch("chainglog.ai.AI", return_value=fake_ai),
                 mock.patch.object(
@@ -533,8 +542,7 @@ Forthcoming
             _git(repo, "add", "pkg_a/foo.txt")
             _git(repo, "commit", "-m", "Change pkg_a")
 
-            fake_ai = mock.MagicMock()
-            fake_ai.summarize_commit.return_value = "Summary of Change pkg_a"
+            fake_ai = FakeAI("Summary of Change pkg_a")
             with (
                 mock.patch("chainglog.ai.AI", return_value=fake_ai),
                 mock.patch.object(sys, "argv", ["chainglog", "update", str(repo)]),
@@ -565,6 +573,120 @@ class PackageDiscoveryTests(unittest.TestCase):
             self.assertEqual([p.version for p in changes.packages], ["1.0.0", "1.0.0"])
             self.assertEqual([p.name for p in changes.changed_packages], ["pkg_a"])
             self.assertEqual([p.name for p in changes.unchanged_packages], ["pkg_b"])
+
+
+class PythonApiTests(unittest.TestCase):
+    def test_dry_run_and_apply_api(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_multi_pkg_repo(Path(td))
+            (repo / "pkg_a" / "foo.txt").write_text("hello\n", encoding="utf-8")
+            _git(repo, "add", "pkg_a/foo.txt")
+            _git(repo, "commit", "-m", "Feature in pkg_a")
+
+            before_a = (repo / "pkg_a" / "CHANGELOG.rst").read_text(encoding="utf-8")
+
+            fake_client = mock.MagicMock()
+            fake_client.models.generate_content.return_value.text = "Summary of Feature"
+            with (
+                mock.patch("chainglog.ai.genai.Client", return_value=fake_client),
+                mock.patch(
+                    "chainglog.ai.httpx.post",
+                    return_value=_fake_decision_response("yes"),
+                ),
+            ):
+                vcs = VCS(repo)
+                changes = vcs.inspect_changes()
+                ai = AI(api_key="test-key")
+                summaries = chainglog.summarize_changes(changes, ai, vcs)
+                plan = chainglog.plan_changelog_updates(
+                    changes,
+                    summaries,
+                    date="2026-12-09",
+                )
+
+            self.assertFalse(plan.applied)
+            self.assertEqual(
+                [u.status for u in plan.package_updates],
+                [
+                    chainglog.PackageUpdateStatus.UPDATED,
+                    chainglog.PackageUpdateStatus.EMPTY_SECTION,
+                ],
+            )
+            self.assertEqual(len(plan.updated_files), 2)
+            self.assertTrue(all(u.diff for u in plan.package_updates))
+            self.assertEqual(
+                (repo / "pkg_a" / "CHANGELOG.rst").read_text(encoding="utf-8"),
+                before_a,
+            )
+
+            applied = chainglog.apply_changelog_updates(plan)
+            self.assertTrue(applied.applied)
+            self.assertIn(
+                "* Summary of Feature",
+                (repo / "pkg_a" / "CHANGELOG.rst").read_text(encoding="utf-8"),
+            )
+
+    def test_plan_errors_on_no_changes_and_cli_dry_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_multi_pkg_repo(Path(td))
+            vcs = VCS(repo)
+            no_changes = vcs.inspect_changes()
+            self.assertFalse(no_changes.has_changes)
+            with self.assertRaises(chainglog.NoChangesError):
+                chainglog.plan_changelog_updates(no_changes, [])
+
+            (repo / "pkg_a" / "foo.txt").write_text("hello\n", encoding="utf-8")
+            _git(repo, "add", "pkg_a/foo.txt")
+            _git(repo, "commit", "-m", "Change pkg_a")
+
+            fake_client = mock.MagicMock()
+            fake_client.models.generate_content.return_value.text = "Summary"
+            with (
+                mock.patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}),
+                mock.patch("chainglog.ai.genai.Client", return_value=fake_client),
+                mock.patch(
+                    "chainglog.ai.httpx.post",
+                    return_value=_fake_decision_response("yes"),
+                ),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    ["chainglog", "update", str(repo), "--dry-run", "--quiet"],
+                ),
+            ):
+                cli.main()
+            self.assertNotIn(
+                "Forthcoming",
+                (repo / "pkg_a" / "CHANGELOG.rst").read_text(encoding="utf-8"),
+            )
+
+    def test_create_missing_changelog(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_multi_pkg_repo(Path(td))
+            _create_package(repo, "pkg_c", "pkg_c", "1.0.0", changelog_text=None)
+            _git(repo, "add", "pkg_c")
+            _git(repo, "commit", "-m", "Add pkg_c")
+
+            fake_client = mock.MagicMock()
+            fake_client.models.generate_content.return_value.text = "Add pkg_c"
+            with (
+                mock.patch("chainglog.ai.genai.Client", return_value=fake_client),
+                mock.patch(
+                    "chainglog.ai.httpx.post",
+                    return_value=_fake_decision_response("yes"),
+                ),
+            ):
+                vcs = VCS(repo)
+                changes = vcs.inspect_changes()
+                ai = AI(api_key="test-key")
+                summaries = chainglog.summarize_changes(changes, ai, vcs)
+                plan = chainglog.plan_changelog_updates(
+                    changes, summaries, create_missing=True
+                )
+                res = chainglog.apply_changelog_updates(plan)
+
+            self.assertTrue((repo / "pkg_c" / "CHANGELOG.rst").exists())
+            self.assertEqual(len(res.updated_files), 3)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import time
 from collections.abc import Callable
@@ -12,6 +13,8 @@ from google.genai import errors, types
 from keyring.errors import KeyringError
 
 from .models import ChainglogError, MissingApiKeyError
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "gemini-4-hydrogen"
 DECISION_MODEL = "gemini-decision-1"
@@ -96,7 +99,9 @@ class RetryTracker:
         if exc.code == 503:
             # Unavailable error
             sleep_seconds = self._get_retry_delay(exc)
-            print(f"Model temporarily unavailable, sleeping for {sleep_seconds}")
+            logger.warning(
+                "Model temporarily unavailable, sleeping for %s", sleep_seconds
+            )
             time.sleep(sleep_seconds)
             return
 
@@ -106,7 +111,7 @@ class RetryTracker:
             if sleep_seconds == 0.0:
                 # Probably out of quota for the day
                 raise exc
-            print(f"Quota exceeded. Retrying in {sleep_seconds} seconds...")
+            logger.warning("Quota exceeded. Retrying in %s seconds...", sleep_seconds)
             time.sleep(sleep_seconds)
             return
 
@@ -145,7 +150,7 @@ class AI:
             )
         self._api_key = resolved_key
         self.client = genai.Client(api_key=resolved_key)
-        self.model = model
+        self.model = model or DEFAULT_MODEL
         self.max_attempts = max_attempts
         self.max_format_attempts = max_format_attempts
 
@@ -233,8 +238,7 @@ class AI:
 
     def summarize_commit(self, message: str) -> str:
         prompt = _PROMPT + message
-        print("Summarizing commit")
-        print(indent(message))
+        logger.info("Summarizing commit\n%s", indent(message))
 
         contents: list[types.Content] = [
             types.Content(role="user", parts=[types.Part.from_text(text=prompt)])
@@ -249,14 +253,15 @@ class AI:
             summary = (response.text or "").strip()
             issue = self._validate_summary_format(summary)
             if issue is None:
-                print("Summary")
-                print(indent(summary))
+                logger.info("Summary\n%s", indent(summary))
                 return summary
 
             if attempt < self.max_format_attempts:
-                print(
-                    f"Summary failed formatting check "
-                    f"({attempt}/{self.max_format_attempts}): {issue}"
+                logger.warning(
+                    "Summary failed formatting check (%d/%d): %s",
+                    attempt,
+                    self.max_format_attempts,
+                    issue,
                 )
                 contents.append(
                     types.Content(
