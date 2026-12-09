@@ -1,12 +1,22 @@
+from __future__ import annotations
+
 import os
 import time
-from typing import Optional
+from collections.abc import Callable
+from typing import TypeVar
 
+import httpx
 import keyring
 from google import genai
-from google.genai import errors
+from google.genai import errors, types
+from keyring.errors import KeyringError
 
 DEFAULT_MODEL = "gemini-4-hydrogen"
+DECISION_MODEL = "gemini-decision-1"
+DECISIONS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/decisions"
+SUMMARY_MAX_ATTEMPTS = 3
+
+_T = TypeVar("_T")
 
 
 _PROMPT = """\
@@ -37,10 +47,30 @@ Summarize this commit message:
 """
 
 
+_DECISION_RUBRIC = """\
+Formatting requirements for a single CHANGELOG.rst bullet body:
+- Active voice and concise single line
+- Inline code MUST use double backticks like ``foo.bar()`` (NEVER single backticks like `foo.bar()` or triple backticks like ```foo```)
+- Links MUST use reStructuredText like `` `#24 <https://...>`_ `` (NEVER Markdown links like `[#24](https://...)`)
+- NO leading bullet (`* ` or `- `) and NO conversational preamble (like `Here is the summary:`)
+"""
+
+
 def indent(text: str) -> str:
     """Return text with an indent on all lines."""
     four_spaces = "    "
     return four_spaces + text.replace("\n", f"\n{four_spaces}").strip()
+
+
+def _validate_summary_deterministically(summary: str) -> str | None:
+    """Run fast deterministic formatting checks before consulting the decision model."""
+    if not summary:
+        return "The output is empty. Provide one concise line of reStructuredText."
+    if "\n" in summary or "\r" in summary:
+        return "The output contains newlines. Combine it into a single line of reStructuredText."
+    if summary.startswith(("*", "-")):
+        return "The output starts with '*' or '-'. Omit the bullet prefix."
+    return None
 
 
 class RetryTracker:
@@ -96,33 +126,158 @@ class RetryTracker:
 class AI:
     """Handles interactions with the Gemini API."""
 
-    def __init__(self, model: str = DEFAULT_MODEL, max_attempts: int = 5):
-        api_key = self._get_gemini_api_key()
-        # If api_key is None, genai will look for a GEMINI_API_KEY env var
-        self.client = genai.Client(api_key=api_key)
+    def __init__(
+        self,
+        model: str = DEFAULT_MODEL,
+        api_key: str | None = None,
+        max_attempts: int = 5,
+        max_format_attempts: int = SUMMARY_MAX_ATTEMPTS,
+    ):
+        if max_format_attempts < 1:
+            raise ValueError("max_format_attempts must be at least 1")
+        resolved_key = api_key or self._get_gemini_api_key()
+        if not resolved_key:
+            raise RuntimeError(
+                "Gemini API key not found. Pass api_key, set GEMINI_API_KEY, "
+                "or store it in keyring ('chainglogs' / 'gemini-api-key')."
+            )
+        self._api_key = resolved_key
+        self.client = genai.Client(api_key=resolved_key)
         self.model = model
         self.max_attempts = max_attempts
+        self.max_format_attempts = max_format_attempts
 
     @staticmethod
-    def _get_gemini_api_key() -> Optional[str]:
-        if "GEMINI_API_KEY" in os.environ:
-            return os.environ["GEMINI_API_KEY"]
-        return keyring.get_password("chainglogs", "gemini-api-key")
+    def _get_gemini_api_key() -> str | None:
+        env_key = os.environ.get("GEMINI_API_KEY")
+        if env_key:
+            return env_key.strip()
+        for service in ("chainglogs", "chainglog"):
+            try:
+                key = keyring.get_password(service, "gemini-api-key")
+            except KeyringError:
+                key = None
+            if key:
+                return key.strip()
+        return None
 
-    def summarize_commit(self, message: str) -> str:
-        prompt = _PROMPT + message
-        print(f"Summarizing commit")
-        print(indent(message))
-
+    def _call_with_retry(self, fn: Callable[[], _T]) -> _T:
         retry = RetryTracker(self.max_attempts)
         while retry:
             try:
-                response = self.client.models.generate_content(
-                    model=self.model, contents=prompt
-                )
-                summary = response.text.strip()
-                print(f"Summary")
-                print(indent(summary))
-                return summary
+                return fn()
             except errors.APIError as e:
                 retry.sleep_from_error(e)
+
+    def _check_format_with_decision_model(self, summary: str) -> str | None:
+        payload = {
+            "model": DECISION_MODEL,
+            "input": [
+                {
+                    "type": "text",
+                    "text": f"{_DECISION_RUBRIC}\nCandidate line:\n{summary}",
+                }
+            ],
+            "questions": {
+                "formatted_correctly": {
+                    "type": "choice",
+                    "instructions": (
+                        "Is the Candidate line properly formatted according to all "
+                        "CHANGELOG.rst reStructuredText rules?"
+                    ),
+                    "criteria": {
+                        "yes": (
+                            "Concise active-voice single line; uses double backticks "
+                            "(``code``) for inline code and reST links (`label <url>`_); "
+                            "no Markdown single backticks (`code`), Markdown links "
+                            "([text](url)), ``` code fences, leading bullets, or "
+                            "conversational preamble."
+                        ),
+                        "no": (
+                            "Uses Markdown single backticks (`code`), Markdown links "
+                            "([text](url)), ``` code fences, leading bullets, "
+                            "conversational preamble, or violates the formatting rules."
+                        ),
+                    },
+                }
+            },
+        }
+
+        def _post() -> dict:
+            resp = httpx.post(
+                DECISIONS_ENDPOINT,
+                headers={"x-goog-api-key": self._api_key},
+                json=payload,
+                timeout=30.0,
+            )
+            errors.APIError.raise_for_response(resp)
+            return resp.json()
+
+        data = self._call_with_retry(_post)
+        ans = (data.get("answers") or {}).get("formatted_correctly") or {}
+        if ans.get("choice") == "yes":
+            return None
+        return (
+            "The formatting check failed. Use concise active voice, double backticks "
+            "(``code``) instead of single backticks or code fences, reST links "
+            "(`label <url>`_) instead of Markdown links, and no preamble."
+        )
+
+    def _validate_summary_format(self, summary: str) -> str | None:
+        issue = _validate_summary_deterministically(summary)
+        if issue is not None:
+            return issue
+        return self._check_format_with_decision_model(summary)
+
+    def summarize_commit(self, message: str) -> str:
+        prompt = _PROMPT + message
+        print("Summarizing commit")
+        print(indent(message))
+
+        contents: list[types.Content] = [
+            types.Content(role="user", parts=[types.Part.from_text(text=prompt)])
+        ]
+        issue: str | None = None
+        for attempt in range(1, self.max_format_attempts + 1):
+            response = self._call_with_retry(
+                lambda c=contents: self.client.models.generate_content(
+                    model=self.model, contents=c
+                )
+            )
+            summary = (response.text or "").strip()
+            issue = self._validate_summary_format(summary)
+            if issue is None:
+                print("Summary")
+                print(indent(summary))
+                return summary
+
+            if attempt < self.max_format_attempts:
+                print(
+                    f"Summary failed formatting check "
+                    f"({attempt}/{self.max_format_attempts}): {issue}"
+                )
+                contents.append(
+                    types.Content(
+                        role="model",
+                        parts=[types.Part.from_text(text=summary or "(empty)")],
+                    )
+                )
+                contents.append(
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part.from_text(
+                                text=(
+                                    f"Your previous response is not formatted correctly: "
+                                    f"{issue}\n"
+                                    "Output ONLY the corrected single line of reStructuredText."
+                                )
+                            )
+                        ],
+                    )
+                )
+
+        raise RuntimeError(
+            f"Failed to produce a valid summary after "
+            f"{self.max_format_attempts} attempts: {issue}"
+        )
