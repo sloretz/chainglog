@@ -1,8 +1,7 @@
-#!/usr/bin/env python3
-
 import argparse
 
 from . import SummarizedEntry
+from .ai import DEFAULT_MODEL
 from .changelog_updater import ChangelogUpdater
 from .vcs import VCS
 
@@ -10,8 +9,13 @@ from .vcs import VCS
 def cmd_show(args):
     """Executes the 'show' command."""
     vcs = VCS(args.path)
-    _, log_entries = vcs.get_recent_changes()
+    previous_tag, log_entries = vcs.get_recent_changes(from_tag=args.from_tag)
     ros_package_paths = vcs.get_ros_package_paths()
+
+    if previous_tag:
+        print(f"Previous tag: {previous_tag}")
+    else:
+        print("Previous tag: None")
 
     if not log_entries:
         print("No changes found since the last tag.")
@@ -36,10 +40,10 @@ def cmd_update(args):
     from .ai import AI
 
     vcs = VCS(args.path)
-    previous_tag, log_entries = vcs.get_recent_changes()
+    previous_tag, log_entries = vcs.get_recent_changes(from_tag=args.from_tag)
     ros_package_paths = vcs.get_ros_package_paths()
 
-    ai_client = AI()
+    ai_client = AI(model=args.model)
     updater = ChangelogUpdater(args.path, args.version)
 
     # Generate AI summaries
@@ -67,6 +71,10 @@ def main():
         "show", help="Show changes and affected packages without modifying files."
     )
     show_parser.add_argument("path", help="Path to the repository")
+    show_parser.add_argument(
+        "--from-tag",
+        help="Optional baseline tag override (defaults to the most recent tag).",
+    )
 
     update_parser = subparsers.add_parser(
         "update", help="Update CHANGELOG.rst files using AI summaries."
@@ -76,6 +84,15 @@ def main():
         "-v",
         "--version",
         help="(optional) Version to put in the changelog. The changelog will say forthcoming if unspecified.",
+    )
+    update_parser.add_argument(
+        "--from-tag",
+        help="Optional baseline tag override (defaults to the most recent tag).",
+    )
+    update_parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=f"Gemini model to use (default: {DEFAULT_MODEL}).",
     )
 
     args = parser.parse_args()
