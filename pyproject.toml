@@ -15,6 +15,7 @@ authors = [
 dependencies = [
     "catkin_pkg",
     "google-genai",
+    "httpx",
     "keyring",
 ]
 
@@ -35,3 +36,6 @@ include = [
     "/LICENSE",
     "/README.md",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
