@@ -8,12 +8,40 @@ from catkin_pkg.changelog import CHANGELOG_FILENAME
 from catkin_pkg.changelog_generator import (
     generate_version_headline,
     get_version_section_match,
+    prepend_version_content,
     version_from_tag,
 )
+from catkin_pkg.package_version import get_forthcoming_label, rename_section
+from docutils.utils import SystemMessage
 
 from . import SummarizedEntry
 
 _FIRST_VERSION_SECTION_RE = re.compile(r"^[^\n]+\r?\n-+\r?$", flags=re.MULTILINE)
+
+
+def _format_section_content(summaries: list[SummarizedEntry]) -> str:
+    """Format bullet items and contributors for a changelog section."""
+    if not summaries:
+        return ""
+    lines = [f"* {s.summary}" for s in summaries]
+    contributors = sorted({s.author for s in summaries if s.author})
+    if contributors:
+        lines.append(f"* Contributors: {', '.join(contributors)}")
+    return "\n".join(lines)
+
+
+def _find_forthcoming_match(data: str) -> re.Match[str] | None:
+    """Find an existing Forthcoming (or '<ver> (forthcoming)') section header."""
+    match = get_version_section_match(data, None)
+    if match is not None:
+        return match
+    try:
+        label = get_forthcoming_label(data)
+    except (RuntimeError, SystemMessage):
+        return None
+    if not label:
+        return None
+    return get_version_section_match(data, label)
 
 
 def _insert_new_section(
@@ -79,18 +107,34 @@ class ChangelogUpdater:
             .date()
             .strftime("%Y-%m-%d")
         )
-        headline = generate_version_headline(self.version, today).rstrip("\n")
+        content = _format_section_content(summaries)
 
-        lines = [headline]
-        lines.extend(f"* {summary.summary}" for summary in summaries)
-        contributors = sorted(
-            {summary.author for summary in summaries if summary.author}
-        )
-        if contributors:
-            lines.append(f"* Contributors: {', '.join(contributors)}")
-        new_text = "\n".join(lines) + "\n\n"
+        updated_data: str | None = None
+        if self.version is None:
+            forthcoming_match = _find_forthcoming_match(data)
+            if forthcoming_match is not None:
+                updated_data = prepend_version_content(
+                    data, forthcoming_match.group(1), content
+                )
+        else:
+            existing_ver_match = get_version_section_match(data, self.version)
+            if existing_ver_match is not None:
+                updated_data = prepend_version_content(data, self.version, content)
+            else:
+                forthcoming_match = _find_forthcoming_match(data)
+                if forthcoming_match is not None:
+                    old_label = forthcoming_match.group(1)
+                    new_label = f"{self.version} ({today})"
+                    promoted = rename_section(data, old_label, new_label)
+                    updated_data = prepend_version_content(
+                        promoted, self.version, content
+                    )
 
-        updated_data = _insert_new_section(data, new_text, previous_tag)
+        if updated_data is None:
+            headline = generate_version_headline(self.version, today).rstrip("\n")
+            new_text = f"{headline}\n{content}\n\n"
+            updated_data = _insert_new_section(data, new_text, previous_tag)
+
         with open(changelog_path, "w", encoding="utf-8") as f:
             f.write(updated_data)
 
