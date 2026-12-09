@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from catkin_pkg.changelog import get_changelog_from_path
+from catkin_pkg.package_version import get_forthcoming_label
 from chainglog import cli
 from chainglog.ai import AI, _validate_summary_deterministically
 from chainglog.vcs import VCS
@@ -297,6 +299,70 @@ class ChangeFilteringTests(unittest.TestCase):
                 pkg_b_changelog.index("Newer pkg_b change"),
                 pkg_b_changelog.index("Older shared change"),
             )
+
+
+class ChangelogFormattingAndInsertionTests(unittest.TestCase):
+    def test_untagged_repo_inserts_under_header_not_at_eof(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "untagged"
+            repo.mkdir()
+            _git(repo, "init")
+            _git(repo, "config", "user.name", "Test User")
+            _git(repo, "config", "user.email", "test@example.com")
+            _create_package(
+                repo,
+                ".",
+                "solo_pkg",
+                "0.1.0",
+                """^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Changelog for package solo_pkg
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+""",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "Initial commit")
+
+            fake_ai = mock.MagicMock()
+            fake_ai.summarize_commit.return_value = "Initial implementation"
+            with (
+                mock.patch("chainglog.ai.AI", return_value=fake_ai),
+                mock.patch.object(sys, "argv", ["chainglog", "update", str(repo)]),
+            ):
+                cli.main()
+
+            rst = (repo / "CHANGELOG.rst").read_text(encoding="utf-8")
+            self.assertEqual(get_forthcoming_label(rst), "Forthcoming")
+            self.assertTrue(
+                rst.startswith(
+                    "^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nChangelog for package solo_pkg"
+                )
+            )
+            self.assertIn(
+                "Forthcoming\n-----------\n* Initial implementation\n* Contributors: Test User\n",
+                rst,
+            )
+            get_changelog_from_path(str(repo / "CHANGELOG.rst"), "solo_pkg")
+
+    def test_missing_tag_in_changelog_inserts_above_first_section(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_multi_pkg_repo(Path(td))
+            # Tag 1.0.1 exists in git, but pkg_a's CHANGELOG.rst only mentions 1.0.0
+            _git(repo, "tag", "1.0.1")
+            (repo / "pkg_a" / "foo.txt").write_text("hello\n", encoding="utf-8")
+            _git(repo, "add", "pkg_a/foo.txt")
+            _git(repo, "commit", "-m", "Add foo")
+
+            fake_ai = mock.MagicMock()
+            fake_ai.summarize_commit.return_value = "Add foo"
+            with (
+                mock.patch("chainglog.ai.AI", return_value=fake_ai),
+                mock.patch.object(sys, "argv", ["chainglog", "update", str(repo)]),
+            ):
+                cli.main()
+
+            rst = (repo / "pkg_a" / "CHANGELOG.rst").read_text(encoding="utf-8")
+            self.assertLess(rst.index("Forthcoming"), rst.index("1.0.0 (2026-01-01)"))
+            get_changelog_from_path(str(repo / "pkg_a" / "CHANGELOG.rst"), "pkg_a")
 
 
 if __name__ == "__main__":
