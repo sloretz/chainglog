@@ -452,5 +452,99 @@ Forthcoming
             self.assertIn("* Existing manual note", pkg_a_rst)
 
 
+class EmptySectionTests(unittest.TestCase):
+    def test_empty_section_created_for_unchanged_package_forthcoming(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_multi_pkg_repo(Path(td))
+            (repo / "pkg_a" / "foo.txt").write_text("hello\n", encoding="utf-8")
+            _git(repo, "add", "pkg_a/foo.txt")
+            _git(repo, "commit", "-m", "Add foo to pkg_a")
+
+            fake_ai = mock.MagicMock()
+            fake_ai.summarize_commit.return_value = "Summary of Add foo"
+            with (
+                mock.patch("chainglog.ai.AI", return_value=fake_ai),
+                mock.patch.object(sys, "argv", ["chainglog", "update", str(repo)]),
+            ):
+                cli.main()
+
+            pkg_a_rst = (repo / "pkg_a" / "CHANGELOG.rst").read_text(encoding="utf-8")
+            pkg_b_rst = (repo / "pkg_b" / "CHANGELOG.rst").read_text(encoding="utf-8")
+
+            self.assertIn("Forthcoming\n-----------\n* Summary of Add foo\n", pkg_a_rst)
+            self.assertIn("Forthcoming\n-----------\n\n1.0.0 (2026-01-01)", pkg_b_rst)
+            self.assertNotIn("Contributors:", pkg_b_rst.split("1.0.0")[0])
+
+            self.assertEqual(get_forthcoming_label(pkg_a_rst), "Forthcoming")
+            self.assertEqual(get_forthcoming_label(pkg_b_rst), "Forthcoming")
+            get_changelog_from_path(str(repo / "pkg_a" / "CHANGELOG.rst"), "pkg_a")
+            get_changelog_from_path(str(repo / "pkg_b" / "CHANGELOG.rst"), "pkg_b")
+
+    def test_empty_section_created_with_explicit_version(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_multi_pkg_repo(Path(td))
+            (repo / "pkg_a" / "foo.txt").write_text("hello\n", encoding="utf-8")
+            _git(repo, "add", "pkg_a/foo.txt")
+            _git(repo, "commit", "-m", "Fix bug in pkg_a")
+
+            fake_ai = mock.MagicMock()
+            fake_ai.summarize_commit.return_value = "Summary of Fix bug"
+            with (
+                mock.patch("chainglog.ai.AI", return_value=fake_ai),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    ["chainglog", "update", str(repo), "--version", "1.0.1"],
+                ),
+            ):
+                cli.main()
+
+            pkg_b_rst = (repo / "pkg_b" / "CHANGELOG.rst").read_text(encoding="utf-8")
+            self.assertIn("\n1.0.1 (", pkg_b_rst)
+            cl_b = get_changelog_from_path(
+                str(repo / "pkg_b" / "CHANGELOG.rst"),
+                "pkg_b",
+            )
+            self.assertEqual(cl_b.get_content_of_version("1.0.1"), [])
+
+    def test_existing_forthcoming_not_duplicated_for_unchanged_package(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_multi_pkg_repo(Path(td))
+            (repo / "pkg_b" / "CHANGELOG.rst").write_text(
+                """^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Changelog for package pkg_b
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Forthcoming
+-----------
+
+1.0.0 (2026-01-01)
+------------------
+* Initial release
+* Contributors: Test User
+""",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "pkg_b/CHANGELOG.rst")
+            _git(repo, "commit", "-m", "Add forthcoming to pkg_b")
+            _git(repo, "tag", "-f", "1.0.0")
+
+            (repo / "pkg_a" / "foo.txt").write_text("hello\n", encoding="utf-8")
+            _git(repo, "add", "pkg_a/foo.txt")
+            _git(repo, "commit", "-m", "Change pkg_a")
+
+            fake_ai = mock.MagicMock()
+            fake_ai.summarize_commit.return_value = "Summary of Change pkg_a"
+            with (
+                mock.patch("chainglog.ai.AI", return_value=fake_ai),
+                mock.patch.object(sys, "argv", ["chainglog", "update", str(repo)]),
+            ):
+                cli.main()
+
+            pkg_b_rst = (repo / "pkg_b" / "CHANGELOG.rst").read_text(encoding="utf-8")
+            self.assertEqual(pkg_b_rst.count("Forthcoming"), 1)
+            self.assertEqual(get_forthcoming_label(pkg_b_rst), "Forthcoming")
+
+
 if __name__ == "__main__":
     unittest.main()
