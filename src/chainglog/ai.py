@@ -1,11 +1,12 @@
 import os
-import random
 import time
 from typing import Optional
 
 import keyring
 from google import genai
 from google.genai import errors
+
+DEFAULT_MODEL = "gemini-4-hydrogen"
 
 
 _PROMPT = """\
@@ -45,14 +46,11 @@ def indent(text: str) -> str:
 class AI:
     """Handles interactions with the Gemini API."""
 
-    def __init__(self):
+    def __init__(self, model: str = DEFAULT_MODEL):
         api_key = self._get_gemini_api_key()
         # If api_key is None, genai will look for a GEMINI_API_KEY env var
         self.client = genai.Client(api_key=api_key)
-        self._acceptable_models = [
-            "gemini-2.5-flash-lite",
-            "gemini-2.5-flash",
-        ]
+        self.model = model
 
     @staticmethod
     def _get_gemini_api_key() -> Optional[str]:
@@ -68,7 +66,7 @@ class AI:
         while True:
             try:
                 response = self.client.models.generate_content(
-                    model=random.choice(self._acceptable_models), contents=prompt
+                    model=self.model, contents=prompt
                 )
                 summary = response.text.strip()
                 print(f"Summary")
