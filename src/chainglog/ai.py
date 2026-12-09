@@ -5,12 +5,16 @@ from __future__ import annotations
 import os
 import random
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import keyring
+from catkin_pkg.changelog_generator_vcs import LogEntry
 from google import genai
 from google.genai import errors
 from keyring.errors import KeyringError
+
+from .models import MissingApiKeyError, SummarizedEntry
+from .vcs import VCS
 
 DEFAULT_MODEL = "gemini-4-hydrogen"
 
@@ -52,6 +56,7 @@ def _clean_summary_line(raw_text: str | None, fallback_msg: str) -> str:
     """Normalize model output into a single CHANGELOG bullet body."""
     text = (raw_text or "").strip()
     if text:
+        # Collapse accidental multi-line responses to a single bullet line
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         text = " ".join(lines)
         if text.startswith(("* ", "- ")):
@@ -77,7 +82,7 @@ class AI:
     ):
         resolved_key = api_key or self._get_gemini_api_key()
         if not resolved_key:
-            raise RuntimeError(
+            raise MissingApiKeyError(
                 "Gemini API key not found. Pass api_key, set GEMINI_API_KEY, "
                 "or store it in keyring ('chainglogs' / 'gemini-api-key')."
             )
@@ -149,6 +154,23 @@ class AI:
                     time.sleep(sleep_seconds)
                     continue
                 raise
+
+    def summarize_commits(
+        self,
+        entries: Sequence[LogEntry],
+        vcs: VCS,
+        on_progress: Callable[[int, int, LogEntry, str], None] | None = None,
+    ) -> list[SummarizedEntry]:
+        """Summarize multiple commit log entries in order."""
+        total = len(entries)
+        summaries: list[SummarizedEntry] = []
+        for idx, entry in enumerate(entries, start=1):
+            linked_msg = vcs.format_log_message(entry.msg)
+            summary = self.summarize_commit(linked_msg)
+            summaries.append(SummarizedEntry(entry=entry, summary=summary))
+            if on_progress is not None:
+                on_progress(idx, total, entry, summary)
+        return summaries
 
     @staticmethod
     def _get_retry_delay(exc: errors.APIError) -> float:
