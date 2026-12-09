@@ -43,14 +43,65 @@ def indent(text: str) -> str:
     return four_spaces + text.replace("\n", f"\n{four_spaces}").strip()
 
 
+class RetryTracker:
+    """Tracks retry attempts and sleeps according to Gemini API errors."""
+
+    def __init__(self, max_attempts: int = 5):
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
+        self.max_attempts = max_attempts
+        self.attempts = 0
+
+    def __bool__(self) -> bool:
+        return self.attempts < self.max_attempts
+
+    def sleep_from_error(self, exc: errors.APIError) -> None:
+        """Sleep based on error details if recoverable, otherwise re-raise."""
+        self.attempts += 1
+        if self.attempts >= self.max_attempts:
+            raise exc
+
+        if exc.code == 503:
+            # Unavailable error
+            sleep_seconds = self._get_retry_delay(exc)
+            print(f"Model temporarily unavailable, sleeping for {sleep_seconds}")
+            time.sleep(sleep_seconds)
+            return
+
+        if exc.code == 429:
+            # Resource Exhausted error
+            sleep_seconds = self._get_retry_delay(exc)
+            if sleep_seconds == 0.0:
+                # Probably out of quota for the day
+                raise exc
+            print(f"Quota exceeded. Retrying in {sleep_seconds} seconds...")
+            time.sleep(sleep_seconds)
+            return
+
+        # Non-recoverable APIError
+        raise exc
+
+    @staticmethod
+    def _get_retry_delay(exc: errors.APIError, default_delay: float = 30.0) -> float:
+        """Parses retryDelay from Google RPC RetryInfo in APIError details."""
+        try:
+            for detail in exc.details["error"]["details"]:
+                if detail.get("@type") == "type.googleapis.com/google.rpc.RetryInfo":
+                    return float(str(detail["retryDelay"]).rstrip("s"))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+        return default_delay
+
+
 class AI:
     """Handles interactions with the Gemini API."""
 
-    def __init__(self, model: str = DEFAULT_MODEL):
+    def __init__(self, model: str = DEFAULT_MODEL, max_attempts: int = 5):
         api_key = self._get_gemini_api_key()
         # If api_key is None, genai will look for a GEMINI_API_KEY env var
         self.client = genai.Client(api_key=api_key)
         self.model = model
+        self.max_attempts = max_attempts
 
     @staticmethod
     def _get_gemini_api_key() -> Optional[str]:
@@ -63,7 +114,8 @@ class AI:
         print(f"Summarizing commit")
         print(indent(message))
 
-        while True:
+        retry = RetryTracker(self.max_attempts)
+        while retry:
             try:
                 response = self.client.models.generate_content(
                     model=self.model, contents=prompt
@@ -72,34 +124,5 @@ class AI:
                 print(f"Summary")
                 print(indent(summary))
                 return summary
-
-            except errors.ClientError as e:
-                if e.code == 503:
-                    # Unavailale error
-                    sleep_seconds = self._get_retry_delay(e)
-                    print(f"Model temporarily unavaiable, sleeping for {sleep_seconds}")
-                    time.sleep(sleep_seconds)
-                    continue
-                if e.code == 429:
-                    # Resource Exhausted error
-                    sleep_seconds = self._get_retry_delay(e)
-                    if sleep_seconds == 0.0:
-                        # Probably out of quota for the day
-                        raise e
-                    print(f"Quota exceeded. Retrying in {sleep_seconds} seconds...")
-                    time.sleep(sleep_seconds)
-                    continue
-                # If it's a different ClientError, re-raise it
-                raise e
-
-    def _get_retry_delay(self, exc: errors.ClientError) -> float:
-        """Parses the retryDelay from the ClientError response details."""
-        default_delay = 30.0
-
-        for detail in exc.details["error"]["details"]:
-            if detail.get("@type") == "type.googleapis.com/google.rpc.RetryInfo":
-                delay_str = detail.get("retryDelay", "30s")
-                # Remove the 's' suffix and convert to float
-                return float(delay_str.rstrip("s"))
-
-        return default_delay
+            except errors.APIError as e:
+                retry.sleep_from_error(e)
