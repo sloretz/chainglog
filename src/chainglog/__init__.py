@@ -12,5 +12,5 @@ class SummarizedEntry:
     def author(self):
         return self.entry.author
 
-    def affects_ros_package(self, ros_package_path):
+    def affects_path(self, ros_package_path):
         return self.entry.affects_path(ros_package_path)

@@ -1,4 +1,8 @@
 import argparse
+import sys
+
+from catkin_pkg.changelog_generator import filter_package_changes
+from catkin_pkg.changelog_generator_vcs import Tag
 
 from . import SummarizedEntry
 from .ai import DEFAULT_MODEL
@@ -21,17 +25,22 @@ def cmd_show(args):
         print("No changes found since the last tag.")
         return
 
+    any_pkg_affected = False
     for entry in log_entries:
         print(f"\nCommit: {entry.msg.splitlines()[0]}")
         print(f"Author: {entry.author}")
         affected_pkgs = [pkg for pkg in ros_package_paths if entry.affects_path(pkg)]
 
         if affected_pkgs:
+            any_pkg_affected = True
             print("Affected packages:")
             for pkg in affected_pkgs:
                 print(f"  - {pkg}")
         else:
             print("Affected packages: None")
+
+    if not any_pkg_affected:
+        print("\nNo changes affect any ROS package.")
 
 
 def cmd_update(args):
@@ -43,21 +52,37 @@ def cmd_update(args):
     previous_tag, log_entries = vcs.get_recent_changes(from_tag=args.from_tag)
     ros_package_paths = vcs.get_ros_package_paths()
 
+    relevant_entries = []
+    for entry in log_entries:
+        for pkg_path in ros_package_paths:
+            if entry.affects_path(pkg_path):
+                relevant_entries.append(entry)
+                break
+
+    if not relevant_entries:
+        since_label = (
+            f"tag '{previous_tag}'" if previous_tag else "the beginning of history"
+        )
+        print(
+            f"Error: No changes found in any ROS package since {since_label}.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     ai_client = AI(model=args.model)
     updater = ChangelogUpdater(args.path, args.version)
 
-    # Generate AI summaries
+    # Generate AI summaries only for commits affecting at least one package
     summaries: list[SummarizedEntry] = []
-    for entry in log_entries:
+    for entry in relevant_entries:
         linked_msg = vcs.format_log_message(entry.msg)
         summary = ai_client.summarize_commit(linked_msg)
         summaries.append(SummarizedEntry(entry=entry, summary=summary))
 
+    tag_key = Tag(None)
+    tag2summaries = {tag_key: summaries}
     for pkg_path in ros_package_paths:
-        subset = []
-        for se in summaries:
-            if se.affects_ros_package(pkg_path):
-                subset.append(se)
+        subset = filter_package_changes(tag2summaries, pkg_path)[tag_key]
         updater.update_package_changelog(pkg_path, subset, previous_tag)
 
 
