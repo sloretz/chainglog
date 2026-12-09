@@ -11,6 +11,8 @@ from google import genai
 from google.genai import errors, types
 from keyring.errors import KeyringError
 
+from .models import ChainglogError, MissingApiKeyError
+
 DEFAULT_MODEL = "gemini-4-hydrogen"
 DECISION_MODEL = "gemini-decision-1"
 DECISIONS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/decisions"
@@ -137,7 +139,7 @@ class AI:
             raise ValueError("max_format_attempts must be at least 1")
         resolved_key = api_key or self._get_gemini_api_key()
         if not resolved_key:
-            raise RuntimeError(
+            raise MissingApiKeyError(
                 "Gemini API key not found. Pass api_key, set GEMINI_API_KEY, "
                 "or store it in keyring ('chainglogs' / 'gemini-api-key')."
             )
@@ -277,7 +279,7 @@ class AI:
                     )
                 )
 
-        raise RuntimeError(
+        raise ChainglogError(
             f"Failed to produce a valid summary after "
             f"{self.max_format_attempts} attempts: {issue}"
         )

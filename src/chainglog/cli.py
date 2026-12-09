@@ -4,7 +4,7 @@ import sys
 from catkin_pkg.changelog_generator import filter_package_changes
 from catkin_pkg.changelog_generator_vcs import Tag
 
-from . import SummarizedEntry
+from . import ChainglogError, NoChangesError, SummarizedEntry
 from .ai import DEFAULT_MODEL
 from .changelog_updater import ChangelogUpdater
 from .vcs import VCS
@@ -63,11 +63,9 @@ def cmd_update(args):
         since_label = (
             f"tag '{previous_tag}'" if previous_tag else "the beginning of history"
         )
-        print(
-            f"Error: No changes found in any ROS package since {since_label}.",
-            file=sys.stderr,
+        raise NoChangesError(
+            f"No changes found in any ROS package since {since_label}."
         )
-        sys.exit(1)
 
     ai_client = AI(model=args.model)
     updater = ChangelogUpdater(args.path, args.version)
@@ -122,10 +120,14 @@ def main():
 
     args = parser.parse_args()
 
-    if args.command == "show":
-        cmd_show(args)
-    elif args.command == "update":
-        cmd_update(args)
+    try:
+        if args.command == "show":
+            cmd_show(args)
+        elif args.command == "update":
+            cmd_update(args)
+    except ChainglogError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

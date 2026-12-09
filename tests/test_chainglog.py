@@ -12,7 +12,7 @@ from unittest import mock
 
 from catkin_pkg.changelog import get_changelog_from_path
 from catkin_pkg.package_version import get_forthcoming_label
-from chainglog import cli
+from chainglog import ChainglogError, MissingApiKeyError, cli
 from chainglog.ai import AI, _validate_summary_deterministically
 from chainglog.vcs import VCS
 
@@ -163,7 +163,7 @@ class AiValidationAndAuthTests(unittest.TestCase):
                 "chainglog.ai.httpx.post",
                 return_value=_fake_decision_response("no"),
             ) as mock_post_fail,
-            self.assertRaises(RuntimeError),
+            self.assertRaises(ChainglogError),
         ):
             AI(api_key="test-key").summarize_commit("Fix foo bug")
 
@@ -174,7 +174,7 @@ class AiValidationAndAuthTests(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, {}, clear=True),
             mock.patch("chainglog.ai.keyring.get_password", return_value=None),
-            self.assertRaises(RuntimeError),
+            self.assertRaises(MissingApiKeyError),
         ):
             AI()
 
@@ -192,7 +192,7 @@ class VcsAndCliFlagTests(unittest.TestCase):
             self.assertEqual(len(entries), 1)
 
             _git(repo, "tag", "ci-snapshot")
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(ChainglogError):
                 VCS(repo).get_recent_changes()
 
             tag_override, entries_override = VCS(repo).get_recent_changes(
@@ -544,6 +544,27 @@ Forthcoming
             pkg_b_rst = (repo / "pkg_b" / "CHANGELOG.rst").read_text(encoding="utf-8")
             self.assertEqual(pkg_b_rst.count("Forthcoming"), 1)
             self.assertEqual(get_forthcoming_label(pkg_b_rst), "Forthcoming")
+
+
+class PackageDiscoveryTests(unittest.TestCase):
+    def test_vcs_raises_chainglog_error_on_non_repo(self):
+        with tempfile.TemporaryDirectory() as td, self.assertRaises(ChainglogError):
+            VCS(td)
+
+    def test_inspect_changes_discovers_packages_and_versions(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_multi_pkg_repo(Path(td))
+            (repo / "pkg_a" / "foo.txt").write_text("hello\n", encoding="utf-8")
+            _git(repo, "add", "pkg_a/foo.txt")
+            _git(repo, "commit", "-m", "Add foo")
+
+            changes = VCS(repo).inspect_changes()
+            self.assertTrue(changes.has_changes)
+            self.assertEqual(changes.previous_tag, "1.0.0")
+            self.assertEqual([p.name for p in changes.packages], ["pkg_a", "pkg_b"])
+            self.assertEqual([p.version for p in changes.packages], ["1.0.0", "1.0.0"])
+            self.assertEqual([p.name for p in changes.changed_packages], ["pkg_a"])
+            self.assertEqual([p.name for p in changes.unchanged_packages], ["pkg_b"])
 
 
 if __name__ == "__main__":
