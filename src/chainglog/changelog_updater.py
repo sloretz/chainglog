@@ -67,6 +67,53 @@ def _insert_new_section(
     return f"{block.rstrip()}\n"
 
 
+def _ensure_target_section(
+    existing_data: str,
+    previous_tag: str | None,
+    version: str | None,
+    date_value: str,
+) -> tuple[str, str | None]:
+    """Ensure the target changelog section exists and return `(text, section_label)`."""
+    if (
+        version is not None
+        and get_version_section_match(existing_data, version) is not None
+    ):
+        return existing_data, version
+
+    forthcoming_match = _find_forthcoming_match(existing_data)
+    if forthcoming_match is not None:
+        label = forthcoming_match.group(1)
+        if version is not None:
+            renamed = rename_section(existing_data, label, f"{version} ({date_value})")
+            return renamed, version
+        return existing_data, label
+
+    headline = generate_version_headline(version, date_value).rstrip("\n")
+    return _insert_new_section(existing_data, f"{headline}\n\n", previous_tag), version
+
+
+def render_updated_changelog(
+    existing_data: str,
+    summaries: list[SummarizedEntry],
+    previous_tag: str | None,
+    version: str | None = None,
+    date_str: str | None = None,
+) -> str:
+    """Compute updated CHANGELOG.rst contents without writing disk."""
+    date_value = date_str or datetime.datetime.now(
+        tz=datetime.timezone.utc
+    ).astimezone().date().strftime("%Y-%m-%d")
+    content = _format_section_content(summaries)
+    data, section_label = _ensure_target_section(
+        existing_data, previous_tag, version, date_value
+    )
+    if not content:
+        return data
+    updated = prepend_version_content(data, section_label, content)
+    assert updated is not None
+    return updated
+
+
 class ChangelogUpdater:
     """Handles the updating and formatting of CHANGELOG.rst files."""
 
@@ -93,49 +140,24 @@ class ChangelogUpdater:
             )
             return
 
-        if len(summaries) == 0:
-            print(f"Skipping {pkg_path} because no recent changes affected it")
-            return
-
         changelog_path = self._changelog_path(pkg_path)
         with open(changelog_path, encoding="utf-8") as f:
             data = f.read()
 
-        today = (
-            datetime.datetime.now(tz=datetime.timezone.utc)
-            .astimezone()
-            .date()
-            .strftime("%Y-%m-%d")
+        updated_data = render_updated_changelog(
+            data,
+            summaries=summaries,
+            previous_tag=previous_tag,
+            version=self.version,
         )
-        content = _format_section_content(summaries)
-
-        updated_data: str | None = None
-        if self.version is None:
-            forthcoming_match = _find_forthcoming_match(data)
-            if forthcoming_match is not None:
-                updated_data = prepend_version_content(
-                    data, forthcoming_match.group(1), content
-                )
-        else:
-            existing_ver_match = get_version_section_match(data, self.version)
-            if existing_ver_match is not None:
-                updated_data = prepend_version_content(data, self.version, content)
-            else:
-                forthcoming_match = _find_forthcoming_match(data)
-                if forthcoming_match is not None:
-                    old_label = forthcoming_match.group(1)
-                    new_label = f"{self.version} ({today})"
-                    promoted = rename_section(data, old_label, new_label)
-                    updated_data = prepend_version_content(
-                        promoted, self.version, content
-                    )
-
-        if updated_data is None:
-            headline = generate_version_headline(self.version, today).rstrip("\n")
-            new_text = f"{headline}\n{content}\n\n"
-            updated_data = _insert_new_section(data, new_text, previous_tag)
+        if updated_data == data:
+            print(f"Unchanged {changelog_path} (section already exists)")
+            return
 
         with open(changelog_path, "w", encoding="utf-8") as f:
             f.write(updated_data)
 
-        print(f"Updated {changelog_path}")
+        if not summaries:
+            print(f"Updated {changelog_path} (empty section)")
+        else:
+            print(f"Updated {changelog_path}")
