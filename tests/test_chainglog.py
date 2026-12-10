@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from chainglog import cli
 from chainglog.ai import AI, _validate_summary_deterministically
 from chainglog.vcs import VCS
 
@@ -196,6 +198,105 @@ class VcsAndCliFlagTests(unittest.TestCase):
             )
             self.assertEqual(tag_override, "1.0.0")
             self.assertEqual(len(entries_override), 1)
+
+
+class ChangeFilteringTests(unittest.TestCase):
+    def test_no_commits_errors(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_multi_pkg_repo(Path(td))
+            before_a = (repo / "pkg_a" / "CHANGELOG.rst").read_text(encoding="utf-8")
+            before_b = (repo / "pkg_b" / "CHANGELOG.rst").read_text(encoding="utf-8")
+
+            with (
+                mock.patch("chainglog.ai.AI") as ai_cls,
+                mock.patch.object(sys, "argv", ["chainglog", "update", str(repo)]),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli.main()
+                self.assertEqual(ctx.exception.code, 1)
+                ai_cls.assert_not_called()
+
+            self.assertEqual(
+                (repo / "pkg_a" / "CHANGELOG.rst").read_text(encoding="utf-8"),
+                before_a,
+            )
+            self.assertEqual(
+                (repo / "pkg_b" / "CHANGELOG.rst").read_text(encoding="utf-8"),
+                before_b,
+            )
+
+    def test_non_package_commits_only_errors(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_multi_pkg_repo(Path(td))
+            (repo / "README.md").write_text("root docs\n", encoding="utf-8")
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "-m", "Update root README")
+
+            before_a = (repo / "pkg_a" / "CHANGELOG.rst").read_text(encoding="utf-8")
+            with (
+                mock.patch("chainglog.ai.AI") as ai_cls,
+                mock.patch.object(sys, "argv", ["chainglog", "update", str(repo)]),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli.main()
+                self.assertEqual(ctx.exception.code, 1)
+                ai_cls.assert_not_called()
+
+            self.assertEqual(
+                (repo / "pkg_a" / "CHANGELOG.rst").read_text(encoding="utf-8"),
+                before_a,
+            )
+
+    def test_skips_summarizing_non_package_commits(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_multi_pkg_repo(Path(td))
+            (repo / "README.md").write_text("root docs\n", encoding="utf-8")
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "-m", "Update root README")
+
+            (repo / "pkg_a" / "foo.txt").write_text("hello\n", encoding="utf-8")
+            _git(repo, "add", "pkg_a/foo.txt")
+            _git(repo, "commit", "-m", "Add foo to pkg_a")
+
+            fake_ai = mock.MagicMock()
+            fake_ai.summarize_commit.return_value = "Summary of Add foo"
+            with (
+                mock.patch("chainglog.ai.AI", return_value=fake_ai),
+                mock.patch.object(sys, "argv", ["chainglog", "update", str(repo)]),
+            ):
+                cli.main()
+
+            fake_ai.summarize_commit.assert_called_once()
+            self.assertIn("Add foo to pkg_a", fake_ai.summarize_commit.call_args[0][0])
+
+    def test_multi_package_commit_summarized_once_and_preserves_order(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_multi_pkg_repo(Path(td))
+            (repo / "pkg_a" / "a1.txt").write_text("a1\n", encoding="utf-8")
+            (repo / "pkg_b" / "b1.txt").write_text("b1\n", encoding="utf-8")
+            _git(repo, "add", "pkg_a/a1.txt", "pkg_b/b1.txt")
+            _git(repo, "commit", "-m", "Older shared change")
+
+            (repo / "pkg_b" / "b2.txt").write_text("b2\n", encoding="utf-8")
+            _git(repo, "add", "pkg_b/b2.txt")
+            _git(repo, "commit", "-m", "Newer pkg_b change")
+
+            fake_ai = mock.MagicMock()
+            fake_ai.summarize_commit.side_effect = lambda msg: msg.strip()
+            with (
+                mock.patch("chainglog.ai.AI", return_value=fake_ai),
+                mock.patch.object(sys, "argv", ["chainglog", "update", str(repo)]),
+            ):
+                cli.main()
+
+            self.assertEqual(fake_ai.summarize_commit.call_count, 2)
+            pkg_b_changelog = (repo / "pkg_b" / "CHANGELOG.rst").read_text(
+                encoding="utf-8"
+            )
+            self.assertLess(
+                pkg_b_changelog.index("Newer pkg_b change"),
+                pkg_b_changelog.index("Older shared change"),
+            )
 
 
 if __name__ == "__main__":
