@@ -1,11 +1,15 @@
+"""CHANGELOG.rst planning, formatting, and file updates."""
+
 from __future__ import annotations
 
 import datetime
+import difflib
 import os
 import re
 
 from catkin_pkg.changelog import CHANGELOG_FILENAME
 from catkin_pkg.changelog_generator import (
+    generate_package_headline,
     generate_version_headline,
     get_version_section_match,
     prepend_version_content,
@@ -14,7 +18,12 @@ from catkin_pkg.changelog_generator import (
 from catkin_pkg.package_version import get_forthcoming_label, rename_section
 from docutils.utils import SystemMessage
 
-from . import SummarizedEntry
+from .models import (
+    PackageChangelogUpdate,
+    PackageInfo,
+    PackageUpdateStatus,
+    SummarizedEntry,
+)
 
 _FIRST_VERSION_SECTION_RE = re.compile(r"^[^\n]+\r?\n-+\r?$", flags=re.MULTILINE)
 
@@ -114,50 +123,65 @@ def render_updated_changelog(
     return updated
 
 
-class ChangelogUpdater:
-    """Handles the updating and formatting of CHANGELOG.rst files."""
-
-    def __init__(self, base_path: str | os.PathLike[str], version: str | None = None):
-        self.base_path = os.fspath(base_path)
-        self.version = version
-
-    def _changelog_path(self, pkg_path: str) -> str:
-        return os.path.join(self.base_path, pkg_path, CHANGELOG_FILENAME)
-
-    def has_changelog(self, pkg_path: str) -> bool:
-        return os.path.exists(self._changelog_path(pkg_path))
-
-    def update_package_changelog(
-        self,
-        pkg_path: str,
-        summaries: list[SummarizedEntry],
-        previous_tag: str | None,
-    ) -> None:
-        if not self.has_changelog(pkg_path):
-            print(self._changelog_path(pkg_path))
-            print(
-                f"Skipping {pkg_path} because it does not have a {CHANGELOG_FILENAME}"
-            )
-            return
-
-        changelog_path = self._changelog_path(pkg_path)
-        with open(changelog_path, encoding="utf-8") as f:
-            data = f.read()
-
-        updated_data = render_updated_changelog(
-            data,
+def plan_package_update(
+    package: PackageInfo,
+    summaries: list[SummarizedEntry],
+    previous_tag: str | None,
+    *,
+    version: str | None = None,
+    date: str | None = None,
+    create_missing: bool = False,
+) -> PackageChangelogUpdate:
+    """Compute the proposed CHANGELOG.rst update and diff for one package."""
+    changelog_path = package.changelog_path
+    if not os.path.exists(changelog_path) and not create_missing:
+        return PackageChangelogUpdate(
+            package=package,
+            changelog_path=changelog_path,
             summaries=summaries,
-            previous_tag=previous_tag,
-            version=self.version,
+            status=PackageUpdateStatus.SKIPPED_MISSING_CHANGELOG,
+            original_content="",
+            updated_content="",
+            diff="",
         )
-        if updated_data == data:
-            print(f"Unchanged {changelog_path} (section already exists)")
-            return
 
-        with open(changelog_path, "w", encoding="utf-8") as f:
-            f.write(updated_data)
+    if os.path.exists(changelog_path):
+        with open(changelog_path, encoding="utf-8") as f:
+            original_content = f.read()
+        base_content = original_content
+    else:
+        original_content = ""
+        base_content = generate_package_headline(package.name)
 
-        if not summaries:
-            print(f"Updated {changelog_path} (empty section)")
-        else:
-            print(f"Updated {changelog_path}")
+    updated_content = render_updated_changelog(
+        base_content,
+        summaries=summaries,
+        previous_tag=previous_tag,
+        version=version,
+        date_str=date,
+    )
+    if updated_content == original_content:
+        status = PackageUpdateStatus.ALREADY_PRESENT
+    elif not summaries:
+        status = PackageUpdateStatus.EMPTY_SECTION
+    else:
+        status = PackageUpdateStatus.UPDATED
+
+    rel_path = os.path.normpath(os.path.join(package.path, CHANGELOG_FILENAME))
+    diff = "".join(
+        difflib.unified_diff(
+            original_content.splitlines(keepends=True),
+            updated_content.splitlines(keepends=True),
+            fromfile=f"a/{rel_path}",
+            tofile=f"b/{rel_path}",
+        )
+    )
+    return PackageChangelogUpdate(
+        package=package,
+        changelog_path=changelog_path,
+        summaries=summaries,
+        status=status,
+        original_content=original_content,
+        updated_content=updated_content,
+        diff=diff,
+    )

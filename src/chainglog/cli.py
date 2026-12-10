@@ -1,90 +1,96 @@
+"""Command-line interface for chainglog."""
+
+from __future__ import annotations
+
 import argparse
+import logging
 import sys
 
-from catkin_pkg.changelog_generator import filter_package_changes
-from catkin_pkg.changelog_generator_vcs import Tag
+from . import (
+    DEFAULT_MODEL,
+    VCS,
+    ChainglogError,
+    NoChangesError,
+    PackageUpdateStatus,
+    apply_changelog_updates,
+    plan_changelog_updates,
+    summarize_changes,
+)
 
-from . import ChainglogError, NoChangesError, SummarizedEntry
-from .ai import DEFAULT_MODEL
-from .changelog_updater import ChangelogUpdater
-from .vcs import VCS
 
-
-def cmd_show(args):
+def cmd_show(args: argparse.Namespace) -> None:
     """Executes the 'show' command."""
     vcs = VCS(args.path)
-    previous_tag, log_entries = vcs.get_recent_changes(from_tag=args.from_tag)
-    ros_package_paths = vcs.get_ros_package_paths()
+    repo_changes = vcs.inspect_changes(from_tag=args.from_tag)
 
-    if previous_tag:
-        print(f"Previous tag: {previous_tag}")
+    if repo_changes.previous_tag:
+        print(f"Previous tag: {repo_changes.previous_tag}")
     else:
         print("Previous tag: None")
 
-    if not log_entries:
+    if not repo_changes.all_commits:
         print("No changes found since the last tag.")
         return
 
-    any_pkg_affected = False
-    for entry in log_entries:
-        print(f"\nCommit: {entry.msg.splitlines()[0]}")
+    pkg_paths = [p.path for p in repo_changes.packages]
+    for entry in repo_changes.all_commits:
+        headline = entry.msg.splitlines()[0] if entry.msg else ""
+        print(f"\nCommit: {headline}")
         print(f"Author: {entry.author}")
-        affected_pkgs = [pkg for pkg in ros_package_paths if entry.affects_path(pkg)]
-
+        affected_pkgs = [pkg for pkg in pkg_paths if entry.affects_path(pkg)]
         if affected_pkgs:
-            any_pkg_affected = True
             print("Affected packages:")
             for pkg in affected_pkgs:
                 print(f"  - {pkg}")
         else:
             print("Affected packages: None")
 
-    if not any_pkg_affected:
+    if not repo_changes.has_changes:
         print("\nNo changes affect any ROS package.")
 
 
-def cmd_update(args):
+def cmd_update(args: argparse.Namespace) -> None:
     """Executes the 'update' command."""
-    # This is a slow import
-    from .ai import AI
-
     vcs = VCS(args.path)
-    previous_tag, log_entries = vcs.get_recent_changes(from_tag=args.from_tag)
-    ros_package_paths = vcs.get_ros_package_paths()
-
-    relevant_entries = []
-    for entry in log_entries:
-        for pkg_path in ros_package_paths:
-            if entry.affects_path(pkg_path):
-                relevant_entries.append(entry)
-                break
-
-    if not relevant_entries:
+    repo_changes = vcs.inspect_changes(from_tag=args.from_tag)
+    if not repo_changes.has_changes:
         since_label = (
-            f"tag '{previous_tag}'" if previous_tag else "the beginning of history"
+            f"tag '{repo_changes.previous_tag}'"
+            if repo_changes.previous_tag
+            else "the beginning of history"
         )
         raise NoChangesError(
             f"No changes found in any ROS package since {since_label}."
         )
 
-    ai_client = AI(model=args.model)
-    updater = ChangelogUpdater(args.path, args.version)
+    # This is a slow import
+    from .ai import AI
 
-    # Generate AI summaries only for commits affecting at least one package
-    summaries: list[SummarizedEntry] = []
-    for entry in relevant_entries:
-        linked_msg = vcs.format_log_message(entry.msg)
-        summary = ai_client.summarize_commit(linked_msg)
-        summaries.append(SummarizedEntry(entry=entry, summary=summary))
+    ai = AI(model=args.model)
+    summaries = summarize_changes(repo_changes, ai, vcs)
+    plan = plan_changelog_updates(
+        repo_changes,
+        summaries,
+        version=args.version,
+        create_missing=args.create_missing,
+    )
+    result = plan if args.dry_run else apply_changelog_updates(plan)
 
-    tag_key = Tag(None)
-    tag2summaries = {tag_key: summaries}
-    for pkg_path in ros_package_paths:
-        subset = filter_package_changes(tag2summaries, pkg_path)[tag_key]
-        updater.update_package_changelog(pkg_path, subset, previous_tag)
+    action = "Would update" if args.dry_run else "Updated"
+    for update in result.package_updates:
+        if update.status is PackageUpdateStatus.SKIPPED_MISSING_CHANGELOG:
+            print(f"Skipped {update.package.path} (missing CHANGELOG.rst)")
+        elif update.status is PackageUpdateStatus.ALREADY_PRESENT:
+            print(f"Unchanged {update.changelog_path} (section already exists)")
+        elif update.status is PackageUpdateStatus.EMPTY_SECTION:
+            print(f"{action} {update.changelog_path} (empty section)")
+        elif update.status is PackageUpdateStatus.UPDATED:
+            print(f"{action} {update.changelog_path}")
+        if args.dry_run and update.diff:
+            print(update.diff)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Generate changelog entries for ROS packages using Gemini."
     )
@@ -117,8 +123,28 @@ def main():
         default=DEFAULT_MODEL,
         help=f"Gemini model to use (default: {DEFAULT_MODEL}).",
     )
+    update_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Compute and print diffs without writing CHANGELOG.rst files.",
+    )
+    update_parser.add_argument(
+        "--create-missing",
+        action="store_true",
+        help="Create CHANGELOG.rst files for packages that do not yet have one.",
+    )
+    update_parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress per-commit prompt/summary output.",
+    )
 
     args = parser.parse_args()
+    logging.basicConfig(format="%(message)s")
+    logging.getLogger(__package__).setLevel(
+        logging.WARNING if getattr(args, "quiet", False) else logging.INFO
+    )
 
     try:
         if args.command == "show":

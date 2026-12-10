@@ -12,7 +12,7 @@ from catkin_pkg.changelog_generator import (
     sorted_tags,
 )
 from catkin_pkg.changelog_generator_vcs import LogEntry, Tag, get_vcs_client
-from catkin_pkg.packages import find_package_paths, find_packages
+from catkin_pkg.packages import find_packages
 
 from .models import ChainglogError, PackageInfo, RepoChanges
 
@@ -26,9 +26,6 @@ class VCS:
             self.client = get_vcs_client(self.path)
         except RuntimeError as e:
             raise ChainglogError(str(e)) from e
-
-    def get_ros_package_paths(self) -> list[str]:
-        return sorted(find_package_paths(self.path))
 
     def get_packages(self) -> list[PackageInfo]:
         """Discover all ROS packages under the repository root."""
