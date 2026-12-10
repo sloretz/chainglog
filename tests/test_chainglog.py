@@ -689,5 +689,121 @@ class PythonApiTests(unittest.TestCase):
             self.assertEqual(len(res.updated_files), 3)
 
 
+class ContributorAttributionTests(unittest.TestCase):
+    def test_excludes_mergify_and_uses_coauthors_and_cherry_pick_origin(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_multi_pkg_repo(Path(td))
+
+            # Commit on a side branch authored by Original Author (reachable in git DB)
+            _git(repo, "checkout", "-b", "rolling")
+            (repo / "pkg_a" / "cherry.txt").write_text("1\n", encoding="utf-8")
+            _git(repo, "add", "pkg_a/cherry.txt")
+            _git(
+                repo,
+                "-c",
+                "user.name=Original Author",
+                "-c",
+                "user.email=orig@example.com",
+                "commit",
+                "-m",
+                "Fix cherry pick bug",
+            )
+            orig_sha = _git(repo, "rev-parse", "HEAD")
+
+            # Back on main branch after 1.0.0:
+            _git(repo, "checkout", "main")
+            # 1) Mergify cherry-pick WITH Co-authored-by trailer
+            (repo / "pkg_a" / "backport.txt").write_text("2\n", encoding="utf-8")
+            _git(repo, "add", "pkg_a/backport.txt")
+            _git(
+                repo,
+                "-c",
+                "user.name=mergify[bot]",
+                "-c",
+                "user.email=37929162+mergify[bot]@users.noreply.github.com",
+                "commit",
+                "-m",
+                (
+                    "Backport feature (#12)\n\n"
+                    f"(cherry picked from commit {orig_sha})\n\n"
+                    "Co-authored-by: Jane Doe <jane@example.com>\n"
+                    "Co-authored-by: Claude <noreply@anthropic.com>\n"
+                ),
+            )
+            # 2) Mergify cherry-pick WITHOUT Co-authored-by trailer (falls back to orig_sha)
+            (repo / "pkg_a" / "cherry_only.txt").write_text("3\n", encoding="utf-8")
+            _git(repo, "add", "pkg_a/cherry_only.txt")
+            _git(
+                repo,
+                "-c",
+                "user.name=mergify[bot]",
+                "-c",
+                "user.email=37929162+mergify[bot]@users.noreply.github.com",
+                "commit",
+                "-m",
+                f"Backport fix (#13)\n\n(cherry picked from commit {orig_sha})\n",
+            )
+            # 3) Normal human commit WITH Co-authored-by trailer
+            (repo / "pkg_a" / "pair.txt").write_text("4\n", encoding="utf-8")
+            _git(repo, "add", "pkg_a/pair.txt")
+            _git(
+                repo,
+                "-c",
+                "user.name=Alice Dev",
+                "-c",
+                "user.email=alice@example.com",
+                "commit",
+                "-m",
+                (
+                    "Add pair feature\n\n"
+                    "Co-authored-by: Bob Dev <bob@example.com>\n"
+                    "Co-authored-by: Alice Dev <alice@example.com>\n"
+                ),
+            )
+
+            fake_ai = FakeAI("Summary line")
+            vcs = VCS(repo)
+            changes = vcs.inspect_changes()
+            summaries = chainglog.summarize_changes(changes, fake_ai, vcs)
+            plan = chainglog.plan_changelog_updates(changes, summaries)
+            chainglog.apply_changelog_updates(plan)
+
+            pkg_a_rst = (repo / "pkg_a" / "CHANGELOG.rst").read_text(encoding="utf-8")
+            self.assertNotIn("mergify[bot]", pkg_a_rst)
+            self.assertIn(
+                "* Contributors: Alice Dev, Bob Dev, Claude, Jane Doe, Original Author",
+                pkg_a_rst,
+            )
+
+    def test_mergify_only_commit_without_origin_omits_contributors_line(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_multi_pkg_repo(Path(td))
+            (repo / "pkg_a" / "bot.txt").write_text("x\n", encoding="utf-8")
+            _git(repo, "add", "pkg_a/bot.txt")
+            _git(
+                repo,
+                "-c",
+                "user.name=mergify[bot]",
+                "-c",
+                "user.email=37929162+mergify[bot]@users.noreply.github.com",
+                "commit",
+                "-m",
+                "Backport (#99)\n\n(cherry picked from commit deadbeef1234567)\n",
+            )
+
+            fake_ai = FakeAI("Summary line")
+            vcs = VCS(repo)
+            changes = vcs.inspect_changes()
+            summaries = chainglog.summarize_changes(changes, fake_ai, vcs)
+            plan = chainglog.plan_changelog_updates(changes, summaries)
+            pkg_a_update = next(
+                u for u in plan.package_updates if u.package.name == "pkg_a"
+            )
+            self.assertNotIn("mergify[bot]", pkg_a_update.updated_content)
+            self.assertNotIn(
+                "* Contributors:", pkg_a_update.updated_content.split("1.0.0")[0]
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
