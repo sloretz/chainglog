@@ -1,10 +1,10 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
 name = "chainglog"
-version = "0.1.0"
+version = "0.2.0"
 description = "Generate ROS package changelogs using Gemini."
 readme = "README.md"
 requires-python = ">=3.8"
