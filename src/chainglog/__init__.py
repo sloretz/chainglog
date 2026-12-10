@@ -56,7 +56,8 @@ def summarize_changes(
     for entry in repo_changes.relevant_commits:
         linked_msg = vcs.format_log_message(entry.msg)
         summary = ai.summarize_commit(linked_msg)
-        summaries.append(SummarizedEntry(entry=entry, summary=summary))
+        authors = vcs.get_entry_authors(entry)
+        summaries.append(SummarizedEntry(entry=entry, summary=summary, authors=authors))
     return summaries
 
 

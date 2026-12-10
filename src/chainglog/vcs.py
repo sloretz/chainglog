@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+import subprocess
 
 from catkin_pkg.changelog import CHANGELOG_FILENAME
 from catkin_pkg.changelog_generator import (
@@ -14,7 +16,17 @@ from catkin_pkg.changelog_generator import (
 from catkin_pkg.changelog_generator_vcs import LogEntry, Tag, get_vcs_client
 from catkin_pkg.packages import find_packages
 
-from .models import ChainglogError, PackageInfo, RepoChanges
+from .models import (
+    ChainglogError,
+    PackageInfo,
+    RepoChanges,
+    dedupe_authors,
+    extract_authors,
+)
+
+_CHERRY_PICK_RE = re.compile(
+    r"^\s*\(cherry picked from commit ([0-9a-fA-F]{7,40})\b", re.MULTILINE
+)
 
 
 class VCS:
@@ -124,3 +136,29 @@ class VCS:
 
     def format_log_message(self, msg: str) -> str:
         return self.client.replace_repository_references(msg)
+
+    def _read_git_commit(self, commit_sha: str) -> tuple[str, str] | None:
+        """Return ``(author, message)`` for a local git commit SHA if reachable."""
+        if self.client.type != "git":
+            return None
+        res = subprocess.run(
+            ["git", "-C", self.path, "show", "-s", "--format=%aN%x00%B", commit_sha],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0 or "\x00" not in res.stdout:
+            return None
+        author, msg = res.stdout.split("\x00", 1)
+        return author.strip(), msg
+
+    def get_entry_authors(self, entry: LogEntry) -> list[str]:
+        """Resolve contributor names from header, Co-authored-by trailers, and cherry-picks."""
+        authors = extract_authors(entry.author, entry.msg)
+        if not authors:
+            for sha in _CHERRY_PICK_RE.findall(entry.msg or ""):
+                upstream = self._read_git_commit(sha)
+                if upstream is not None:
+                    up_author, up_msg = upstream
+                    authors.extend(extract_authors(up_author, up_msg))
+        return dedupe_authors(authors)

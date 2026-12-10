@@ -35,8 +35,10 @@ def cmd_show(args: argparse.Namespace) -> None:
     pkg_paths = [p.path for p in repo_changes.packages]
     for entry in repo_changes.all_commits:
         headline = entry.msg.splitlines()[0] if entry.msg else ""
+        authors = vcs.get_entry_authors(entry)
+        author_label = ", ".join(authors) if authors else entry.author
         print(f"\nCommit: {headline}")
-        print(f"Author: {entry.author}")
+        print(f"Author: {author_label}")
         affected_pkgs = [pkg for pkg in pkg_paths if entry.affects_path(pkg)]
         if affected_pkgs:
             print("Affected packages:")

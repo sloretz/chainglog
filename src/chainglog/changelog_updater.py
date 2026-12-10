@@ -33,7 +33,9 @@ def _format_section_content(summaries: list[SummarizedEntry]) -> str:
     if not summaries:
         return ""
     lines = [f"* {s.summary}" for s in summaries]
-    contributors = sorted({s.author for s in summaries if s.author})
+    contributors = sorted(
+        {author for s in summaries for author in (s.authors or []) if author}
+    )
     if contributors:
         lines.append(f"* Contributors: {', '.join(contributors)}")
     return "\n".join(lines)

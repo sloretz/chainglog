@@ -2,10 +2,50 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import Enum
 
 from catkin_pkg.changelog_generator_vcs import LogEntry
+
+EXCLUDED_AUTHORS = frozenset({"mergify[bot]"})
+
+_CO_AUTHOR_RE = re.compile(r"^\s*Co-authored-by:\s*(.+)$", re.MULTILINE | re.IGNORECASE)
+_EMAIL_SUFFIX_RE = re.compile(r"\s*<[^>]*>\s*$")
+
+
+def _clean_author_name(raw_name: str) -> str:
+    without_email = _EMAIL_SUFFIX_RE.sub("", raw_name.strip())
+    return without_email.strip().strip("\"'").strip()
+
+
+def dedupe_authors(authors: list[str]) -> list[str]:
+    """Return unique non-excluded author names preserving first-seen order."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for raw in authors:
+        name = _clean_author_name(raw)
+        if not name or name.casefold() in EXCLUDED_AUTHORS or name in seen:
+            continue
+        seen.add(name)
+        result.append(name)
+    return result
+
+
+def parse_co_authors(message: str) -> list[str]:
+    """Extract contributor names from ``Co-authored-by:`` commit trailers."""
+    return [
+        cleaned
+        for match in _CO_AUTHOR_RE.finditer(message or "")
+        if (cleaned := _clean_author_name(match.group(1)))
+    ]
+
+
+def extract_authors(author: str, message: str) -> list[str]:
+    """Extract attributed author names from commit header and Co-authored-by trailers."""
+    candidates = [author] if author else []
+    candidates.extend(parse_co_authors(message))
+    return dedupe_authors(candidates)
 
 
 class ChainglogError(RuntimeError):
@@ -37,10 +77,15 @@ class SummarizedEntry:
 
     entry: LogEntry
     summary: str
+    authors: list[str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.authors is None:
+            self.authors = extract_authors(self.entry.author, self.entry.msg)
 
     @property
     def author(self) -> str:
-        return self.entry.author
+        return self.authors[0] if self.authors else ""
 
     @property
     def message(self) -> str:
